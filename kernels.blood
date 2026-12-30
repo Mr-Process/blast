@@ -1,0 +1,207 @@
+// Copyright (c) 2026 NovaTerra Ventures LLC
+// SPDX-License-Identifier: MIT
+
+/// `blast` numeric kernels: the small pieces a trainer would call — softmax,
+/// log-softmax, cross-entropy and its gradient, a finite-difference gradient check,
+/// and a LoRA low-rank helper. Plain `f64` vectors, no autograd, no tensors.
+namespace blood_blast
+
+/// Numerically stable softmax: subtract the max before exponentiating, so logits of
+/// any finite magnitude do not overflow.
+pub fn softmax(xs: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = Vec.new()
+    if xs.len() == 0 { return out }
+    let m = xs[0]
+    let j: u64 = 1
+    while j < xs.len() {
+        if xs[j] > m { m = xs[j] }
+        j = j + 1
+    }
+    let sum: f64 = 0.0
+    for x in xs {
+        let e = (x - m).exp()
+        out.push(e)
+        sum = sum + e
+    }
+    let k: u64 = 0
+    while k < out.len() {
+        out[k] = out[k] / sum
+        k = k + 1
+    }
+    out
+}
+
+/// Log-softmax: `x - m - ln(sum(exp(x - m)))`. Finite for finite logits.
+pub fn log_softmax(xs: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = Vec.new()
+    if xs.len() == 0 { return out }
+    let m = xs[0]
+    let j: u64 = 1
+    while j < xs.len() {
+        if xs[j] > m { m = xs[j] }
+        j = j + 1
+    }
+    let sum: f64 = 0.0
+    for x in xs {
+        sum = sum + (x - m).exp()
+    }
+    let lse = m + sum.ln()
+    for x in xs {
+        out.push(x - lse)
+    }
+    out
+}
+
+/// Cross-entropy loss for one example: `-log_softmax(logits)[target]`.
+pub fn cross_entropy(logits: Vec<f64>, target: u64) -> f64 {
+    let ls = log_softmax(logits)
+    if target >= ls.len() { return 0.0 }
+    -ls[target]
+}
+
+/// Gradient of cross-entropy with respect to the logits: `softmax(logits) - one_hot(target)`.
+pub fn cross_entropy_grad(logits: Vec<f64>, target: u64) -> Vec<f64> {
+    let g = softmax(logits)
+    if target < g.len() {
+        g[target] = g[target] - 1.0
+    }
+    g
+}
+
+/// Largest absolute difference between [[cross_entropy_grad]] and a central finite
+/// difference of the loss with step `eps` (1e-6 for `f64`). A correct gradient gives
+/// a value below about 1e-6; a bug in the kernel shows up as a large number.
+pub fn grad_check(logits: Vec<f64>, target: u64) -> f64 {
+    let eps = 1e-6
+    let analytic = cross_entropy_grad(logits, target)
+    let worst: f64 = 0.0
+    let i: u64 = 0
+    while i < logits.len() {
+        let plus: Vec<f64> = Vec.new()
+        let k: u64 = 0
+        while k < logits.len() {
+            plus.push(if k == i { logits[k] + eps } else { logits[k] })
+            k = k + 1
+        }
+        let minus: Vec<f64> = Vec.new()
+        let k2: u64 = 0
+        while k2 < logits.len() {
+            minus.push(if k2 == i { logits[k2] - eps } else { logits[k2] })
+            k2 = k2 + 1
+        }
+        let numeric = (cross_entropy(plus, target) - cross_entropy(minus, target)) / (2.0 * eps)
+        let d = (numeric - analytic[i]).abs()
+        if d > worst { worst = d }
+        i = i + 1
+    }
+    worst
+}
+
+/// Trainable parameters a LoRA adapter adds to a `d_out x d_in` linear layer at rank
+/// `r`: `r * (d_in + d_out)`. The frozen base matrix is not counted.
+pub fn lora_params(rank: u64, d_in: u64, d_out: u64) -> u64 {
+    rank * (d_in + d_out)
+}
+
+/// LoRA scaling `alpha / r`, the factor applied to the low-rank product.
+pub fn lora_scale(alpha: f64, rank: u64) -> f64 {
+    if rank == 0 { return 0.0 }
+    alpha / (rank.to_f64())
+}
+
+/// Merge a LoRA adapter into a row-major `d_out x d_in` weight matrix:
+/// `W' = W + scale * B @ A`, where `B` is `d_out x r` and `A` is `r x d_in`
+/// (both row-major). Returns the new weights.
+pub fn lora_merge(weights: Vec<f64>, b: Vec<f64>, a: Vec<f64>, d_out: u64, d_in: u64, rank: u64, scale: f64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.new()
+    let i: u64 = 0
+    while i < d_out {
+        let j: u64 = 0
+        while j < d_in {
+            let delta: f64 = 0.0
+            let k: u64 = 0
+            while k < rank {
+                delta = delta + b[i * rank + k] * a[k * d_in + j]
+                k = k + 1
+            }
+            out.push(weights[i * d_in + j] + scale * delta)
+            j = j + 1
+        }
+        i = i + 1
+    }
+    out
+}
+
+/// Sum of a slice of floats.
+pub fn sum(xs: Vec<f64>) -> f64 {
+    let s: f64 = 0.0
+    for x in xs { s = s + x }
+    s
+}
+
+test "softmax of equal logits is uniform and sums to one" {
+    let p = softmax(vec_of([0.0, 0.0]))
+    assert (p[0] - 0.5).abs() < 1e-15
+    assert (p[1] - 0.5).abs() < 1e-15
+    let q = softmax(vec_of([1.0, 2.0, 3.0]))
+    assert (sum(q) - 1.0).abs() < 1e-12
+    assert q[2] > q[1] && q[1] > q[0]
+}
+
+test "softmax does not overflow on large logits" {
+    let p = softmax(vec_of([1000.0, 1000.0]))
+    assert (p[0] - 0.5).abs() < 1e-15
+    let q = softmax(vec_of([1000.0, 0.0]))
+    assert (q[0] - 1.0).abs() < 1e-12
+    assert q[1] < 1e-12
+}
+
+test "log_softmax agrees with the log of softmax" {
+    let xs = vec_of([0.5, -1.0, 2.0])
+    let ls = log_softmax(xs)
+    let p = softmax(xs)
+    let i: u64 = 0
+    while i < 3 {
+        assert (ls[i] - p[i].ln()).abs() < 1e-12
+        i = i + 1
+    }
+}
+
+test "cross-entropy of uniform logits is ln(k)" {
+    let l = cross_entropy(vec_of([0.0, 0.0]), 0)
+    assert (l - 0.6931471805599453).abs() < 1e-12
+    let l4 = cross_entropy(vec_of([0.0, 0.0, 0.0, 0.0]), 3)
+    assert (l4 - 1.3862943611198906).abs() < 1e-12
+    // A confident correct prediction has near-zero loss.
+    assert cross_entropy(vec_of([10.0, 0.0]), 0) < 1e-4
+}
+
+test "the analytic gradient matches finite differences" {
+    let logits = vec_of([0.3, -1.2, 2.4, 0.0])
+    let worst = grad_check(logits, 2)
+    assert worst < 1e-6
+    let g = cross_entropy_grad(logits, 2)
+    assert (sum(g)).abs() < 1e-12
+    assert g[2] < 0.0
+}
+
+test "LoRA parameter count, scale and merge" {
+    assert lora_params(4, 8, 8) == 64
+    assert lora_params(8, 512, 512) == 8192
+    assert (lora_scale(8.0, 4) - 2.0).abs() < 1e-15
+    // 2x2 identity base, rank 1: B = [[1],[2]], A = [[3, 4]], scale 1.
+    let w = vec_of([1.0, 0.0, 0.0, 1.0])
+    let b = vec_of([1.0, 2.0])
+    let a = vec_of([3.0, 4.0])
+    let m = lora_merge(w, b, a, 2, 2, 1, 1.0)
+    assert (m[0] - 4.0).abs() < 1e-12
+    assert (m[1] - 4.0).abs() < 1e-12
+    assert (m[2] - 6.0).abs() < 1e-12
+    assert (m[3] - 9.0).abs() < 1e-12
+}
+
+fn vec_of(xs: [f64]) -> Vec<f64> {
+    let v: Vec<f64> = Vec.new()
+    for x in xs { v.push(x) }
+    v
+}

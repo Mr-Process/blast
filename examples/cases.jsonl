@@ -1,0 +1,4 @@
+{"id":"c1","expected":"the cat sat on the mat","actual":"the cat sat on the mat"}
+{"id":"c2","expected":"the cat sat on the mat","actual":"the cat sat quietly on the warm mat"}
+{"id":"c3","expected":"512 tokens","actual":"about five hundred tokens"}
+{"id":"c4","expected":"softmax outputs sum to one","actual":"Softmax outputs always sum to one."}

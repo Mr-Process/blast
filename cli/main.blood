@@ -1,0 +1,271 @@
+// Copyright (c) 2026 NovaTerra Ventures LLC
+// SPDX-License-Identifier: MIT
+
+/// `blast` CLI: train and use a BPE tokenizer, validate and shard a JSONL dataset,
+/// index a corpus through a local Ollama embedding endpoint, score outputs, and
+/// print the numeric kernels.
+namespace blood_blast_cli
+
+fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError, std.Overflow } {
+    std.sys.Stdio.write_out("${s}\n")?
+}
+
+fn read_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    std.sys.Fs.read_text(path)?
+}
+
+fn read_ids(path: str) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let text = std.sys.Fs.read_text(path)?
+    let ids: Vec<u64> = Vec.new()
+    for w in std.text.split_whitespace(text) {
+        ids.push(std.num.parse_u64(w)?)
+    }
+    ids
+}
+
+fn f64_str(x: f64) -> str {
+    // Four decimals is plenty for a report line.
+    let scaled = (x * 10_000.0).round()
+    let whole = (scaled / 10_000.0).trunc().to_i64()
+    let frac = (scaled - (whole.to_f64() * 10_000.0)).abs().to_i64()
+    let pad = if frac < 1000 { "000" } else if frac < 100 { "00" } else if frac < 10 { "0" } else { "" }
+    "${whole}.${pad}${frac}"
+}
+
+fn cmd_train_bpe(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    if args.len() < 4 {
+        write_line("usage: blast train-bpe FILE VOCAB_SIZE OUT.json")?
+        return
+    }
+    let text = read_file(args[1])?
+    let size = std.num.parse_u64(args[2])?
+    let v = blood_blast.train(text, size)
+    let json = blood_blast.vocab_json(v)
+    let bytes: [u8] = json
+    std.sys.Fs.write_atomic(args[3], bytes)?
+    write_line("tokens: ${v.tokens.len()} (256 bytes + ${v.merge_a.len()} merges)")?
+    write_line("corpus bytes: ${text.len()}")?
+    let ids = blood_blast.encode(v, text)
+    write_line("corpus tokens: ${ids.len()}  bytes/token: ${f64_str(text.len().to_f64() / ids.len().to_f64())}")?
+    write_line("vocab: ${args[3]}")?
+}
+
+fn cmd_encode(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow } {
+    if args.len() < 3 {
+        write_line("usage: blast encode VOCAB.json FILE [IDS_OUT]")?
+        return
+    }
+    let v = blood_blast.parse_vocab(read_file(args[1])?)?
+    let text = read_file(args[2])?
+    let ids = blood_blast.encode(v, text)
+    write_line("bytes: ${text.len()}  tokens: ${ids.len()}  bytes/token: ${f64_str(text.len().to_f64() / ids.len().to_f64())}")?
+    if args.len() > 3 {
+        let out: str = ""
+        for id in ids {
+            out = "${out}${id} "
+        }
+        let bytes: [u8] = out
+        std.sys.Fs.write_atomic(args[3], bytes)?
+        write_line("ids: ${args[3]}")?
+    }
+}
+
+fn cmd_decode(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow } {
+    if args.len() < 4 {
+        write_line("usage: blast decode VOCAB.json IDS_FILE OUT")?
+        return
+    }
+    let v = blood_blast.parse_vocab(read_file(args[1])?)?
+    let ids = read_ids(args[2])?
+    let text = blood_blast.decode(v, ids)?
+    let bytes: [u8] = text
+    std.sys.Fs.write_atomic(args[3], bytes)?
+    write_line("decoded ${ids.len()} tokens -> ${text.len()} bytes")?
+}
+
+fn cmd_stats(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow } {
+    if args.len() < 3 {
+        write_line("usage: blast stats FILE.jsonl VOCAB.json [BUCKET_WIDTH]")?
+        return
+    }
+    let text = read_file(args[1])?
+    let v = blood_blast.parse_vocab(read_file(args[2])?)?
+    let width = if args.len() > 3 { std.num.parse_u64(args[3])? } else { 16u64 }
+    let problems = blood_blast.validate(text)
+    let s = blood_blast.stats(text, v, width)
+    write_line("lines: ${s.lines}  records: ${s.valid_records}  blanks: ${s.blank_lines}  invalid: ${s.invalid_lines}")?
+    write_line("bytes: ${s.total_bytes}  tokens: ${s.total_tokens}  min: ${s.min_tokens}  max: ${s.max_tokens}  mean: ${f64_str(s.total_tokens.to_f64() / s.valid_records.to_f64())}")?
+    write_line("length histogram (bucket width ${width}):")?
+    for b in s.histogram {
+        let bar: str = ""
+        let i: u64 = 0
+        while i < b.count {
+            std.text.push(mut bar, "#")
+            i = i + 1
+        }
+        write_line("  ${b.lo}-${b.hi}: ${b.count} ${bar}")?
+    }
+    if problems.len() > 0 {
+        write_line("problems:")?
+        for p in problems {
+            write_line("  line ${p.line}: ${p.message}")?
+        }
+    }
+}
+
+fn cmd_split(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    if args.len() < 4 {
+        write_line("usage: blast split FILE.jsonl VAL_PERCENT OUT_DIR [SHARDS]")?
+        return
+    }
+    let text = read_file(args[1])?
+    let pct = std.num.parse_u64(args[2])?
+    let dir = args[3]
+    let shard_n = if args.len() > 4 { std.num.parse_u64(args[4])? } else { 0u64 }
+    let s = blood_blast.split(text, pct)
+    std.sys.Fs.create_dir(dir)?
+    let train_bytes: [u8] = blood_blast.join_lines(s.train)
+    let val_bytes: [u8] = blood_blast.join_lines(s.val)
+    std.sys.Fs.write_atomic("${dir}/train.jsonl", train_bytes)?
+    std.sys.Fs.write_atomic("${dir}/val.jsonl", val_bytes)?
+    write_line("train: ${s.train.len()}  val: ${s.val.len()}  (${pct}% validation)")?
+    if shard_n > 0 {
+        let ts = blood_blast.shards(s.train, shard_n)
+        let vs = blood_blast.shards(s.val, shard_n)
+        let i: u64 = 0
+        while i < ts.len() {
+            let tb: [u8] = blood_blast.join_lines(ts[i])
+            std.sys.Fs.write_atomic("${dir}/train-${i}.jsonl", tb)?
+            i = i + 1
+        }
+        let j: u64 = 0
+        while j < vs.len() {
+            let vb: [u8] = blood_blast.join_lines(vs[j])
+            std.sys.Fs.write_atomic("${dir}/val-${j}.jsonl", vb)?
+            j = j + 1
+        }
+        write_line("shards: ${shard_n} train + ${shard_n} val")?
+    }
+}
+
+fn cmd_embed(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, http.Client } fails { std.sys.IoError, std.Malformed, std.json.Bad, http.ClientError, std.Overflow } {
+    if args.len() < 4 {
+        write_line("usage: blast embed INDEX.jsonl MODEL DOCS.txt [ENDPOINT]")?
+        return
+    }
+    let index_path = args[1]
+    let model = args[2]
+    let docs = read_file(args[3])?
+    let endpoint = if args.len() > 4 { args[4].clone() } else { blood_blast.DEFAULT_EMBED_ENDPOINT.clone() }
+    let index: Vec<blood_blast.IndexRecord> = if std.sys.Fs.exists(index_path)? {
+        blood_blast.parse_index(read_file(index_path)?)?
+    } else {
+        Vec.new()
+    }
+    let added: u64 = 0
+    let start = index.len()
+    for line in std.text.lines(docs) {
+        let t = std.text.trim(line)
+        if t.len() == 0 { continue }
+        let vec = blood_blast.embed(endpoint, model, t)?
+        index.push(blood_blast.IndexRecord { id: "doc-${start + added}", text: t.clone(), vector: vec })
+        added = added + 1
+    }
+    let out: [u8] = blood_blast.index_text(index)
+    std.sys.Fs.write_atomic(index_path, out)?
+    write_line("embedded: ${added}  index records: ${index.len()}  model: ${model}")?
+    write_line("index: ${index_path}")?
+}
+
+fn cmd_search(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, http.Client } fails { std.sys.IoError, std.Malformed, std.json.Bad, http.ClientError, std.Overflow } {
+    if args.len() < 4 {
+        write_line("usage: blast search INDEX.jsonl MODEL QUERY [TOP_K] [ENDPOINT]")?
+        return
+    }
+    let index = blood_blast.parse_index(read_file(args[1])?)?
+    let model = args[2]
+    let query = args[3]
+    let top_k = if args.len() > 4 { std.num.parse_u64(args[4])? } else { 3u64 }
+    let endpoint = if args.len() > 5 { args[5].clone() } else { blood_blast.DEFAULT_EMBED_ENDPOINT.clone() }
+    let qv = blood_blast.embed(endpoint, model, query)?
+    let hits = blood_blast.search(index, qv, top_k)
+    for h in hits {
+        write_line("${f64_str(h.score)}  ${h.id}  ${h.text}")?
+    }
+}
+
+fn cmd_eval(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow } {
+    if args.len() < 2 {
+        write_line("usage: blast eval FILE.jsonl")?
+        return
+    }
+    let cases = blood_blast.parse_cases(read_file(args[1])?)?
+    let rep = blood_blast.evaluate(cases)
+    for s in rep.scores {
+        let mark = if s.exact { "exact" } else { "     " }
+        write_line("${s.id}  ${mark}  token-F1 ${f64_str(s.f1)}")?
+    }
+    write_line("cases: ${rep.total}  exact: ${rep.exact}  mean token-F1: ${f64_str(rep.mean_f1)}  unigram perplexity: ${f64_str(rep.perplexity)}")?
+}
+
+fn cmd_kernels() needs { std.sys.Stdio } fails { std.sys.IoError, std.Overflow } {
+    let logits: Vec<f64> = Vec.new()
+    logits.push(2.0)
+    logits.push(1.0)
+    logits.push(0.1)
+    let p = blood_blast.softmax(logits)
+    write_line("softmax([2.0, 1.0, 0.1]) = [${f64_str(p[0])}, ${f64_str(p[1])}, ${f64_str(p[2])}]")?
+    write_line("cross-entropy(logits, target 0) = ${f64_str(blood_blast.cross_entropy(logits, 0))}")?
+    write_line("cross-entropy(logits, target 2) = ${f64_str(blood_blast.cross_entropy(logits, 2))}")?
+    let worst = blood_blast.grad_check(logits, 2)
+    write_line("gradient check (max |analytic - numeric|) = ${worst}")?
+    write_line("LoRA rank 8 on 512x512: ${blood_blast.lora_params(8, 512, 512)} trainable params, scale ${f64_str(blood_blast.lora_scale(16.0, 8))}")?
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, http.ClientError, std.Overflow } {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let args = std.os.args()
+        if args.len() < 1 {
+            write_line("usage: blast <train-bpe|encode|decode|stats|split|embed|search|eval|kernels> ...")?
+            return
+        }
+        let cmd = args[0].clone()
+        if cmd == "train-bpe" {
+            cmd_train_bpe(args)?
+            return
+        }
+        if cmd == "encode" {
+            cmd_encode(args)?
+            return
+        }
+        if cmd == "decode" {
+            cmd_decode(args)?
+            return
+        }
+        if cmd == "stats" {
+            cmd_stats(args)?
+            return
+        }
+        if cmd == "split" {
+            cmd_split(args)?
+            return
+        }
+        if cmd == "embed" {
+            cmd_embed(args)?
+            return
+        }
+        if cmd == "search" {
+            cmd_search(args)?
+            return
+        }
+        if cmd == "eval" {
+            cmd_eval(args)?
+            return
+        }
+        if cmd == "kernels" {
+            cmd_kernels()?
+            return
+        }
+        write_line("unknown command: ${cmd}")?
+    }
+}

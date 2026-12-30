@@ -1,0 +1,182 @@
+// Copyright (c) 2026 NovaTerra Ventures LLC
+// SPDX-License-Identifier: MIT
+
+/// `blast` vector store: call a local Ollama embedding endpoint
+/// (`http://127.0.0.1:11434/api/embed`), keep the vectors in a JSONL index, and
+/// search the corpus by cosine similarity. No hosted service, no API key.
+namespace blood_blast
+
+/// Request body for Ollama's `/api/embed`.
+@derive(std.Json)
+pub struct EmbedRequest {
+    model: str
+    input: str
+}
+
+/// Response body: one embedding per input.
+@derive(std.Json)
+pub struct EmbedResponse {
+    embeddings: Vec<Vec<f64>>
+}
+
+/// One indexed document: its text and its embedding.
+@derive(std.Json)
+pub struct IndexRecord {
+    id: str
+    text: str
+    vector: Vec<f64>
+}
+
+/// One search hit.
+pub struct Hit {
+    index: u64
+    id: str
+    score: f64
+    text: str
+}
+
+/// The default local endpoint.
+pub const DEFAULT_EMBED_ENDPOINT: str = "http://127.0.0.1:11434/api/embed"
+
+/// Cosine similarity of two equal-length vectors; 0 when either is empty or the
+/// lengths differ.
+pub fn cosine(a: Vec<f64>, b: Vec<f64>) -> f64 {
+    if a.len() != b.len() || a.len() == 0 { return 0.0 }
+    let dot: f64 = 0.0
+    let na: f64 = 0.0
+    let nb: f64 = 0.0
+    let i: u64 = 0
+    while i < a.len() {
+        dot = dot + a[i] * b[i]
+        na = na + a[i] * a[i]
+        nb = nb + b[i] * b[i]
+        i = i + 1
+    }
+    let denom = na.sqrt() * nb.sqrt()
+    if denom == 0.0 { return 0.0 }
+    dot / denom
+}
+
+/// Embed one text through the local Ollama `/api/embed` endpoint.
+pub fn embed(endpoint: str, model: str, text: str) -> Vec<f64> needs { http.Client } fails { http.ClientError, std.json.Bad } {
+    let body = std.json.encode(EmbedRequest { model: model.clone(), input: text.clone() })
+    let request = http.ClientRequest.post(endpoint)
+        .with_timeout(http.ClientTimeout { total_ms: 60_000 })
+        .with_json_body(body)
+    let resp = http.Client.execute(request)?.filter_status_ok()?
+    let wire = resp.text()?
+    let parsed = std.json.decode<EmbedResponse>(wire)?
+    if parsed.embeddings.len() == 0 { return Vec.new() }
+    parsed.embeddings[0].clone()
+}
+
+/// Rank every record in the index by cosine similarity to `query`, best first.
+/// Ties keep their index order. Returns at most `top_k` hits (0 means all).
+pub fn search(index: Vec<IndexRecord>, query: Vec<f64>, top_k: u64) -> Vec<Hit> {
+    let hits: Vec<Hit> = Vec.new()
+    let i: u64 = 0
+    while i < index.len() {
+        let r = index[i]
+        hits.push(Hit { index: i, id: r.id.clone(), score: cosine(r.vector, query), text: r.text.clone() })
+        i = i + 1
+    }
+    // Insertion sort by descending score (stable), so ties keep index order.
+    let a: u64 = 1
+    while a < hits.len() {
+        let cur: Hit = hits[a].clone()
+        let j = a
+        while j > 0 && hits[j - 1].score < cur.score {
+            let prev: Hit = hits[j - 1].clone()
+            hits[j] = prev
+            j = j - 1
+        }
+        hits[j] = cur
+        a = a + 1
+    }
+    if top_k > 0 && hits.len() > top_k {
+        let out: Vec<Hit> = Vec.new()
+        let k: u64 = 0
+        while k < top_k {
+            out.push(hits[k].clone())
+            k = k + 1
+        }
+        return out
+    }
+    hits
+}
+
+/// The index as JSONL text, one record per line.
+pub fn index_text(index: Vec<IndexRecord>) -> str {
+    let out: str = ""
+    for r in index {
+        out = "${out}${std.json.encode(r)}\n"
+    }
+    out
+}
+
+/// Parse a JSONL index file.
+pub fn parse_index(text: str) -> Vec<IndexRecord> fails { std.json.Bad } {
+    let out: Vec<IndexRecord> = Vec.new()
+    for line in std.text.lines(text) {
+        let t = std.text.trim(line)
+        if t.len() == 0 { continue }
+        out.push(std.json.decode<IndexRecord>(t)?)
+    }
+    out
+}
+
+test "cosine similarity of simple vectors" {
+    let a = v3(1.0, 0.0, 0.0)
+    let b = v3(1.0, 0.0, 0.0)
+    let c = v3(0.0, 1.0, 0.0)
+    assert (cosine(a, b) - 1.0).abs() < 1e-15
+    assert cosine(a, c).abs() < 1e-15
+    assert (cosine(a, v3(-1.0, 0.0, 0.0)) + 1.0).abs() < 1e-15
+    assert cosine(v3(1.0, 2.0, 3.0), v3(2.0, 4.0, 6.0)) > 0.999999
+    assert cosine(v3(0.0, 0.0, 0.0), a) == 0.0
+}
+
+test "search ranks the nearest vectors first and honours top_k" {
+    let idx: Vec<IndexRecord> = Vec.new()
+    idx.push(IndexRecord { id: "a", text: "apple", vector: v3(1.0, 0.0, 0.0) })
+    idx.push(IndexRecord { id: "b", text: "banana", vector: v3(0.0, 1.0, 0.0) })
+    idx.push(IndexRecord { id: "c", text: "apricot", vector: v3(0.9, 0.1, 0.0) })
+    let hits = search(idx, v3(1.0, 0.0, 0.0), 2)
+    assert hits.len() == 2
+    assert hits[0].id == "a"
+    assert hits[1].id == "c"
+    assert hits[0].score >= hits[1].score
+    let all = search(idx, v3(0.0, 1.0, 0.0), 0)
+    assert all.len() == 3
+    assert all[0].id == "b"
+}
+
+test "the index round-trips through JSONL" {
+    let idx: Vec<IndexRecord> = Vec.new()
+    idx.push(IndexRecord { id: "a", text: "hello", vector: v3(0.5, 0.25, 0.125) })
+    idx.push(IndexRecord { id: "b", text: "world", vector: v3(0.0, 1.0, 2.0) })
+    let text = index_text(idx)
+    let back = parse_index(text)?
+    assert back.len() == 2
+    assert back[1].id == "b"
+    assert (back[0].vector[2] - 0.125).abs() < 1e-15
+    let hits = search(back, back[0].vector, 1)
+    assert hits[0].id == "a"
+}
+
+test "embed parses an Ollama /api/embed reply" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/api/embed", 200, r#"{"model":"nomic-embed-text","embeddings":[[0.1,0.2,0.3]]}"#)
+        let v = embed("http://127.0.0.1:11434/api/embed", "nomic-embed-text", "hello")?
+        assert v.len() == 3
+        assert (v[1] - 0.2).abs() < 1e-15
+    }
+}
+
+fn v3(a: f64, b: f64, c: f64) -> Vec<f64> {
+    let v: Vec<f64> = Vec.new()
+    v.push(a)
+    v.push(b)
+    v.push(c)
+    v
+}

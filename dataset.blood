@@ -1,0 +1,273 @@
+// Copyright (c) 2026 NovaTerra Ventures LLC
+// SPDX-License-Identifier: MIT
+
+/// `blast` dataset tools: validate a JSONL training file (`{"text": "..."}` per
+/// line), count tokens with a BPE vocabulary, histogram the record lengths, and
+/// split the file deterministically into train/validation and shards.
+namespace blood_blast
+
+/// One training example. Extra JSON fields are ignored by the decoder.
+@derive(std.Json)
+pub struct Row {
+    text: str
+}
+
+/// One validation problem: the 1-based line number and what is wrong.
+pub struct Problem {
+    line: u64
+    message: str
+}
+
+/// One length-histogram bin: `lo..hi` token counts and how many records fell there.
+pub struct HistogramBin {
+    lo: u64
+    hi: u64
+    count: u64
+}
+
+/// Dataset summary produced by [[stats]].
+pub struct DatasetStats {
+    lines: u64
+    blank_lines: u64
+    valid_records: u64
+    invalid_lines: u64
+    total_bytes: u64
+    total_tokens: u64
+    min_tokens: u64
+    max_tokens: u64
+    histogram: Vec<HistogramBin>
+}
+
+/// A deterministic train/validation split.
+pub struct Split {
+    train: Vec<str>
+    val: Vec<str>
+}
+
+/// Parse the non-blank lines of a JSONL file into rows. Fails on the first bad line
+/// with the JSON error; use [[validate]] to collect every problem instead.
+pub fn parse_rows(text: str) -> Vec<Row> fails { std.json.Bad } {
+    let rows: Vec<Row> = Vec.new()
+    for line in std.text.lines(text) {
+        let t = std.text.trim(line)
+        if t.len() == 0 { continue }
+        rows.push(std.json.decode<Row>(t)?)
+    }
+    rows
+}
+
+/// Check every non-blank line: valid JSON object with a non-empty `text` string.
+/// Returns one [[Problem]] per bad line (empty when the file is clean).
+pub fn validate(text: str) -> Vec<Problem> {
+    let problems: Vec<Problem> = Vec.new()
+    let n: u64 = 0
+    for line in std.text.lines(text) {
+        n = n + 1
+        let t = std.text.trim(line)
+        if t.len() == 0 { continue }
+        let got = try { std.json.decode<Row>(t)? } catch { _ => Row { text: "" } }
+        if got.text.len() == 0 {
+            // Distinguish "no text field / bad JSON" from an empty string value.
+            let parsed: Option<Row> = try { Option.Some(std.json.decode<Row>(t)?) } catch { _ => Option.None }
+            match parsed {
+                Option.None => problems.push(Problem { line: n, message: "not JSON or no string `text` field" })
+                Option.Some(_) => problems.push(Problem { line: n, message: "empty `text`" })
+            }
+        }
+    }
+    problems
+}
+
+/// Count the non-blank lines in a JSONL file.
+pub fn count_records(text: str) -> u64 {
+    let n: u64 = 0
+    for line in std.text.lines(text) {
+        if std.text.trim(line).len() > 0 { n = n + 1 }
+    }
+    n
+}
+
+/// Token statistics and a length histogram for the valid rows of a JSONL file.
+/// `bucket_width` groups token counts into fixed-width bins (0 means 16).
+pub fn stats(text: str, vocab: Vocab, bucket_width: u64) -> DatasetStats {
+    let w = if bucket_width == 0 { 16u64 } else { bucket_width }
+    let counts: Vec<u64> = Vec.new()
+    let total_bytes: u64 = 0
+    let total_tokens: u64 = 0
+    let min_tokens: u64 = 0
+    let max_tokens: u64 = 0
+    let lines: u64 = 0
+    let blank: u64 = 0
+    let invalid: u64 = 0
+    for line in std.text.lines(text) {
+        lines = lines + 1
+        let t = std.text.trim(line)
+        if t.len() == 0 {
+            blank = blank + 1
+            continue
+        }
+        let got = try { std.json.decode<Row>(t)? } catch { _ => Row { text: "" } }
+        if got.text.len() == 0 {
+            invalid = invalid + 1
+            continue
+        }
+        let nt = encode(vocab, got.text).len()
+        counts.push(nt)
+        total_bytes = total_bytes + got.text.len()
+        total_tokens = total_tokens + nt
+        if counts.len() == 1 || nt < min_tokens { min_tokens = nt }
+        if nt > max_tokens { max_tokens = nt }
+    }
+    let buckets: Vec<u64> = Vec.new()
+    for c in counts {
+        let bi = c / w
+        while buckets.len() <= bi {
+            buckets.push(0)
+        }
+        buckets[bi] = buckets[bi] + 1
+    }
+    let hist: Vec<HistogramBin> = Vec.new()
+    let bi: u64 = 0
+    while bi < buckets.len() {
+        hist.push(HistogramBin { lo: bi * w, hi: bi * w + w - 1, count: buckets[bi] })
+        bi = bi + 1
+    }
+    DatasetStats {
+        lines: lines
+        blank_lines: blank
+        valid_records: counts.len()
+        invalid_lines: invalid
+        total_bytes: total_bytes
+        total_tokens: total_tokens
+        min_tokens: min_tokens
+        max_tokens: max_tokens
+        histogram: hist
+    }
+}
+
+/// The first byte of BLAKE3 of `line`, used as a stable hash for splitting.
+fn line_hash(line: str) -> u64 {
+    let bytes: [u8] = line
+    let d: [u8; 32] = std.hash.blake3(bytes)
+    d[0].to_u64()
+}
+
+/// Deterministically split the non-blank lines of a JSONL file: a line goes to the
+/// validation set when `hash(line) % 100 < val_percent`. The same file always gives
+/// the same split, and the split is independent of line order.
+pub fn split(text: str, val_percent: u64) -> Split {
+    let train: Vec<str> = Vec.new()
+    let val: Vec<str> = Vec.new()
+    for line in std.text.lines(text) {
+        let t = std.text.trim(line)
+        if t.len() == 0 { continue }
+        if line_hash(t) % 100 < val_percent {
+            val.push(t.clone())
+        } else {
+            train.push(t.clone())
+        }
+    }
+    Split { train: train, val: val }
+}
+
+/// Deal `lines` round-robin into `n` shards (shard `i` gets lines i, i+n, i+2n, ...).
+pub fn shards(lines: Vec<str>, n: u64) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = Vec.new()
+    let k = if n == 0 { 1u64 } else { n }
+    let i: u64 = 0
+    while i < k {
+        out.push(Vec.new())
+        i = i + 1
+    }
+    let j: u64 = 0
+    for line in lines {
+        out[j % k].push(line.clone())
+        j = j + 1
+    }
+    out
+}
+
+/// Join lines into JSONL text with a trailing newline per line.
+pub fn join_lines(lines: Vec<str>) -> str {
+    let out: str = ""
+    for l in lines {
+        out = "${out}${l}\n"
+    }
+    out
+}
+
+test "a clean JSONL validates and counts records" {
+    let jsonl = r#"{"text":"hello world"}
+{"text":"the cat sat on the mat"}
+
+{"text":"a third record"}"#
+    assert validate(jsonl).len() == 0
+    assert count_records(jsonl) == 3
+    let rows = parse_rows(jsonl)?
+    assert rows.len() == 3
+    assert rows[1].text == "the cat sat on the mat"
+}
+
+test "bad lines are reported with their line numbers" {
+    let jsonl = r#"{"text":"ok"}
+not json
+{"txt":"wrong field"}
+{"text":""}
+{"text":"fine"}"#
+    let p = validate(jsonl)
+    assert p.len() == 3
+    assert p[0].line == 2
+    assert p[1].line == 3
+    assert p[2].line == 4
+}
+
+test "stats counts tokens and buckets the lengths" {
+    let v = empty_vocab()
+    let jsonl = r#"{"text":"abc"}
+{"text":"abcdefghij"}
+{"text":"xyz"}"#
+    let s = stats(jsonl, v, 4)
+    assert s.valid_records == 3
+    assert s.total_tokens == 16
+    assert s.min_tokens == 3
+    assert s.max_tokens == 10
+    assert s.total_bytes == 16
+    assert s.histogram.len() == 3
+    assert s.histogram[0].count == 2
+    assert s.histogram[1].count == 0
+    assert s.histogram[2].count == 1
+}
+
+test "the split is deterministic, disjoint and lossless" {
+    let jsonl = r#"{"text":"one"}
+{"text":"two"}
+{"text":"three"}
+{"text":"four"}
+{"text":"five"}
+{"text":"six"}
+{"text":"seven"}
+{"text":"eight"}"#
+    let a = split(jsonl, 25)
+    let b = split(jsonl, 25)
+    assert a.train.len() + a.val.len() == 8
+    assert a.train.len() == b.train.len()
+    // The same line always lands on the same side.
+    for l in a.val { assert b.val.contains(l) }
+    let s = split(jsonl, 0)
+    assert s.val.len() == 0 && s.train.len() == 8
+    let all = split(jsonl, 100)
+    assert all.val.len() == 8 && all.train.len() == 0
+}
+
+test "shards deal round-robin and preserve every line" {
+    let lines: Vec<str> = Vec.new()
+    for i in 0..7 {
+        lines.push("l${i}")
+    }
+    let sh = shards(lines, 3)
+    assert sh.len() == 3
+    assert sh[0].len() == 3
+    assert sh[1].len() == 2
+    assert sh[2].len() == 2
+    assert sh[0][0] == "l0" && sh[1][0] == "l1" && sh[2][0] == "l2"
+}

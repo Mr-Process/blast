@@ -1,0 +1,12 @@
+{"text":"The tokenizer turns text into ids and back again."}
+{"text":"A byte-level BPE starts from 256 byte tokens and learns the frequent pairs."}
+{"text":"Small local models run well on Apple silicon with Ollama or MLX."}
+{"text":"Embeddings map a sentence to a vector so similar sentences sit close together."}
+{"text":"Cross-entropy measures how surprised a model is by the right answer."}
+{"text":"A LoRA adapter freezes the base weights and trains a small low-rank update."}
+{"text":"Datasets should be split deterministically so a rerun shows the same validation set."}
+{"text":"Perplexity is the exponent of the average negative log-likelihood."}
+{"text":"Validation catches a broken line before training reads it."}
+{"text":"The quick brown fox jumps over the lazy dog."}
+{"text":"The quick brown fox jumps over the lazy dog again."}
+{"text":"Shards let a reader stream a dataset one piece at a time."}

@@ -1,0 +1,32 @@
+<html><body style="margin:0;background:#120a05"><pre style="margin:0;padding:22px;color:#ffedd5;font:15px/1.45 Menlo,monospace;white-space:pre-wrap">$ ./blast train-bpe ~/Dev/active/blood/README.md 420 vocab.json
+tokens: 420 (256 bytes + 164 merges)
+corpus bytes: 10100
+corpus tokens: 5712  bytes/token: 1.7682
+
+$ ./blast encode vocab.json README.md ids.txt &amp;&amp; ./blast decode vocab.json ids.txt back.md &amp;&amp; cmp README.md back.md
+bytes: 10100  tokens: 5712  bytes/token: 1.7682
+decoded 5712 tokens -&gt; 10100 bytes          # byte-identical
+
+$ ./blast stats examples/sample.jsonl vocab.json 4
+lines: 12  records: 12  invalid: 0
+bytes: 768  tokens: 491  min: 27  max: 52  mean: 40.9167
+  24-27: 1 #    40-43: 2 ##
+  28-31: 2 ##   48-51: 2 ##
+
+$ ./blast embed index.jsonl nomic-embed-text docs.txt &amp;&amp; ./blast search index.jsonl nomic-embed-text "how do tokens convert back to text?" 2
+0.7535  doc-0  The tokenizer turns text into token ids.
+0.4538  doc-3  Datasets are split into train and validation shards.
+
+$ ./blast eval examples/cases.jsonl
+c1  exact  token-F1 1.0000
+c2         token-F1 0.8571
+cases: 4  exact: 1  mean token-F1: 0.7749  unigram perplexity: 13.8219
+
+$ ./blast kernels
+softmax([2.0, 1.0, 0.1]) = [0.6590, 0.2424, 0.000986]
+cross-entropy(logits, target 0) = 0.4170
+gradient check (max |analytic - numeric|) = 2.105761121029559e-10
+LoRA rank 8 on 512x512: 8192 trainable params, scale 2.0000
+
+$ blood test
+ok listed=0 picked=27 executed=6 passed=27 failed=0 skipped=0 refused=0 cached=21</pre></body></html>
